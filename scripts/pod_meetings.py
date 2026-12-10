@@ -599,6 +599,7 @@ def process_folder(pod: Pod, folder: str, door: str, model: str, window: int | N
             shutil.copyfileobj(r, f)
         people = meta.get("participants") if isinstance(meta.get("participants"), list) else []
         transcript, turns = transcribe(audio, language, people)
+        start = audio_start(audio)
     mid = meta.get("id") if isinstance(meta.get("id"), str) else ""
     parts = meeting_parts(list(folders), mid) if mid else []
     parts = parts if folder in parts else [folder]
@@ -608,7 +609,7 @@ def process_folder(pod: Pod, folder: str, door: str, model: str, window: int | N
         # better: mark the folder for good instead of downloading it again every pass.
         pod.put(folder + "failed", b"no speech in the recording\n", "text/plain")
         return "failed: no speech in the recording"
-    tl = timed(turns, language, door, model, window)
+    tl = timed(turns, language, door, model, window, start=start)
     if whole is None:
         # An empty draft: the phone shows nothing for this part, and the part heard last
         # brings the whole meeting's.
@@ -624,10 +625,23 @@ def process_folder(pod: Pod, folder: str, door: str, model: str, window: int | N
     return "done" if len(parts) == 1 else f"done, drafted the whole meeting ({len(parts)} parts)"
 
 
+def audio_start(path: Path) -> float | None:
+    """Where a part sits in the whole recording, in seconds: a part cut from a long WebM keeps
+    the recording's own timecodes (part 6 of a meeting starts at 7424.9 s), which is how the
+    phone finds it in its own copy of the whole meeting. None when ffprobe cannot say."""
+    try:
+        out = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=start_time",
+                              "-of", "default=nw=1:nk=1", str(path)], capture_output=True, text=True, timeout=60)
+        return round(float(out.stdout.strip()), 3)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
 def timed(turns: list[dict], language: str, door: str, model: str, window: int | None,
-          ask_fn=ask) -> dict | None:
-    """Each part's own timeline (its times start at its own zero). The sections are a
-    nicety: a model that fails them leaves one untitled section, never the part unwritten."""
+          ask_fn=ask, start: float | None = None) -> dict | None:
+    """Each part's own timeline (its times start at its own zero; `start` says where that zero
+    is in the whole recording). The sections and their summaries are a nicety: a model that
+    fails them leaves one untitled section, never the part unwritten."""
     if not turns:
         return None
     lang = LANGUAGES.get(language, "the language the meeting was held in")
@@ -637,7 +651,12 @@ def timed(turns: list[dict], language: str, door: str, model: str, window: int |
     except (ValueError, RuntimeError, OSError) as e:  # broken JSON, a refusal, the door gone
         log(f"sections not cut: {type(e).__name__}: {e}")
         cut = timeline.repair(None, len(turns))
-    return timeline.build(turns, cut)
+    cut = timeline.summarize(turns, cut, lang, lambda system, user: ask_fn(door, model, system, user),
+                             piece_chars(window))
+    tl = timeline.build(turns, cut)
+    if start is not None:
+        tl["start"] = start
+    return tl
 
 
 def box_model(door: str, listing: dict | None = None) -> tuple[str, int | None]:
@@ -882,7 +901,14 @@ def selftest() -> None:
     assert [(s["from"], s["title"], s["at"]) for s in tl["sections"]] == [(0, "", "Neil: a"), (1, "two", "Alex: b")], tl
     def down(*a):
         raise RuntimeError("the door refused")
-    assert timed(ts, "en", "d", "m", None, down)["sections"] == [{"from": 0, "title": "", "gist": "", "at": "Neil: a"}]
+    assert timed(ts, "en", "d", "m", None, down)["sections"] == [
+        {"from": 0, "title": "", "gist": "", "summary": "", "points": [], "at": "Neil: a"}]
+    # Each section then gets its own summary; `start` places the part in the whole recording.
+    def both(door, model, system, user):
+        return {"summary": "s"} if "summarise one section" in system else {"sections": [{"from": 1, "title": "two"}]}
+    tl = timed(ts, "en", "d", "m", None, both, start=7424.947)
+    assert [s["summary"] for s in tl["sections"]] == ["s", "s"] and tl["start"] == 7424.947, tl
+    assert "start" not in timed(ts, "en", "d", "m", None, both)
     assert timed([], "en", "d", "m", None, down) is None
 
     # Credentials file: a clear exit, never a traceback, never the secret.

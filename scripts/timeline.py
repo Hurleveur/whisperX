@@ -7,6 +7,7 @@ starts and what to call it, since a model asked for timestamps invents them.
 
     python scripts/timeline.py --selftest
     python scripts/timeline.py --backfill <meeting id>   # a meeting the worker did before timelines
+    python scripts/timeline.py --summaries <meeting id>  # add section summaries, keep the sections
 """
 
 import json
@@ -17,6 +18,7 @@ import sys
 MINUTES_PER_SECTION = 6  # the box model follows a number, never "one per topic" (2026-11-26)
 SECTIONS_MAX = 12
 TITLE_MAX, GIST_MAX, AT_MAX = 60, 240, 160
+SUMMARY_MAX, POINT_MAX, POINTS_MAX = 900, 200, 4
 SECTION_PROMPT = (
     "You divide a meeting transcript into the sections it naturally falls into. Each line"
     " starts with its turn number in brackets. Reply with one JSON object and nothing else:"
@@ -24,6 +26,15 @@ SECTION_PROMPT = (
     ' words", "gist": "one sentence on what was said"}}]}}. Give {n} sections, in order; the'
     " first starts at turn {first}; a new section starts where the topic changes, never in the"
     " middle of one. Write the titles and gists in {language}."
+)
+
+# One section at a time, from its own turns: the applet shows it when that section is picked.
+SUMMARY_PROMPT = (
+    "You summarise one section of a meeting transcript. Each line is one turn, its speaker"
+    " first. Reply with one JSON object and nothing else: {{\"summary\": \"2 to 4 sentences on"
+    " what was said and by whom\", \"points\": [\"at most {most} short lines: a decision, an idea"
+    " or an open question raised here\"]}}. Use only what the transcript says; an empty list"
+    " when nothing qualifies. Write in {language}."
 )
 
 
@@ -122,6 +133,25 @@ def asked(ask_fn, system: str, user: str):
                 raise
 
 
+def summarize(ts: list[dict], cut: list[dict], language: str, ask_fn, size: int) -> list[dict]:
+    """Each section with its `summary` and `points`, asked from that section's turns alone (cut
+    to `size` characters). A section the model fails keeps its gist and gets empty fields."""
+    out = []
+    for i, s in enumerate(cut):
+        end = cut[i + 1]["from"] if i + 1 < len(cut) else len(ts)
+        text = "\n".join(f"{t['who'] or '-'}: {t['text']}" for t in ts[s["from"]:end])[:size]
+        try:
+            raw = asked(ask_fn, SUMMARY_PROMPT.format(most=POINTS_MAX, language=language), text)
+        except (ValueError, RuntimeError, OSError):
+            raw = None
+        raw = raw if isinstance(raw, dict) else {}
+        points = raw.get("points") if isinstance(raw.get("points"), list) else []
+        summary = raw.get("summary")
+        out.append({**s, "summary": summary.strip()[:SUMMARY_MAX] if isinstance(summary, str) else "",
+                    "points": [p.strip()[:POINT_MAX] for p in points if isinstance(p, str) and p.strip()][:POINTS_MAX]})
+    return out
+
+
 def build(ts: list[dict], cut: list[dict]) -> dict:
     """What goes in `timeline.json`. Turn text stays in transcript.txt; a section carries the
     `at` of its first turn so the applet can scroll there."""
@@ -139,9 +169,11 @@ def names_from(segments: list, transcript: str) -> dict:
             if "speaker" in s and ":" in line}
 
 
-def backfill(mid: str) -> int:
+def backfill(mid: str, keep: bool = False) -> int:
     """Write timeline.json into each finished part of one meeting, from the whisperX JSON this
-    box kept (transcripts/<folder>-<audio stem>.json) and the names its transcript.txt shows."""
+    box kept (transcripts/<folder>-<audio stem>.json) and the names its transcript.txt shows.
+    With `keep`, a part's sections already cut stay as they are and only get their summaries
+    and the part's `start` (its audio is fetched to read that)."""
     import pod_meetings as pm  # the worker imports this module: imported here, not at the top
 
     pod = pm.Pod(pm.load_creds(pm.CREDS_FILE))
@@ -159,7 +191,26 @@ def backfill(mid: str) -> int:
         except (OSError, ValueError) as e:  # no transcript yet, or not transcribed on this box
             pm.log(f"{name}: skipped: {type(e).__name__}: {e}")
             continue
-        tl = pm.timed(turns(segments, names_from(segments, transcript)), meta.get("language", ""), door, model, window)
+        ts = turns(segments, names_from(segments, transcript))
+        if keep:
+            try:
+                old = json.loads(pod.get_bytes(folder + "timeline.json"))
+            except (OSError, ValueError) as e:
+                pm.log(f"{name}: skipped, no timeline to keep: {type(e).__name__}: {e}")
+                continue
+            cut = [{k: v for k, v in s.items() if k in ("from", "title", "gist")} for s in old.get("sections") or []]
+            lang = pm.LANGUAGES.get(meta.get("language", ""), "the language the meeting was held in")
+            tl = build(ts, summarize(ts, cut, lang, lambda system, user: pm.ask(door, model, system, user),
+                                     pm.piece_chars(window)))
+            with pm.tempfile.TemporaryDirectory(prefix="pod-meetings-") as tmp:
+                audio = pm.Path(tmp) / pm.Path(meta["audio"]).name
+                with pod.request("GET", folder + pm.urllib.parse.quote(meta["audio"])) as r, audio.open("wb") as f:
+                    pm.shutil.copyfileobj(r, f)
+                start = pm.audio_start(audio)
+            if start is not None:
+                tl["start"] = start
+        else:
+            tl = pm.timed(ts, meta.get("language", ""), door, model, window)
         if tl:
             pod.put(folder + "timeline.json", json.dumps(tl, ensure_ascii=False).encode(), "application/json")
             written += 1
@@ -223,6 +274,18 @@ def selftest() -> None:
     assert tl["turns"][1] == {"who": "S1", "t0": 3.2, "t1": 4.0} and "text" not in tl["turns"][0]
     assert [s["at"] for s in tl["sections"]] == ["Neil: Hi.", "UNKNOWN: Who?"], tl
     json.dumps(tl)
+    # Each section is summarised from its own turns; a failed one keeps empty fields.
+    seen = []
+    def summ(system, user):
+        seen.append(user)
+        if user.startswith("UNKNOWN"):
+            raise RuntimeError("door gone")
+        return {"summary": " said hi ", "points": ["a", 3, " ", "b", "c", "d", "e"]}
+    sm = summarize(ts, [{"from": 0, "title": "t", "gist": "g"}, {"from": 2, "title": "u", "gist": ""}], "English", summ, 10 ** 6)
+    assert seen[0] == "Neil: Hi. Still me.\nS1: Me now." and seen[1].startswith("UNKNOWN: Who?\nNeil: Back."), seen
+    assert sm[0]["summary"] == "said hi" and sm[0]["points"] == ["a", "b", "c", "d"] and sm[0]["gist"] == "g", sm
+    assert sm[1]["summary"] == "" and sm[1]["points"] == [] and sm[1]["title"] == "u", sm
+    assert "at most 4 short lines" in SUMMARY_PROMPT.format(most=POINTS_MAX, language="French")
     segs2 = [{"speaker": "S0", "text": "a"}, {"text": "b"}, {"speaker": "S1", "text": "c"}]
     assert names_from(segs2, "Neil: a\nUNKNOWN: b\nSPEAKER_01: c") == {"S0": "Neil", "S1": "SPEAKER_01"}
     assert names_from(segs2, "Neil: a") == {}, "lines and segments out of step: no names rather than wrong ones"
@@ -234,5 +297,7 @@ if __name__ == "__main__":
         selftest()
     elif len(sys.argv) == 3 and sys.argv[1] == "--backfill":
         sys.exit(backfill(sys.argv[2]))
+    elif len(sys.argv) == 3 and sys.argv[1] == "--summaries":
+        sys.exit(backfill(sys.argv[2], keep=True))
     else:
         sys.exit(__doc__)
