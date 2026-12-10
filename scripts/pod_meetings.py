@@ -39,6 +39,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import live_translate  # noqa: E402  (post() and the one-request-at-a-time BOX lock)
 import meeting_inbox  # noqa: E402  (DOOR_FILE, running_box_model)
+import timeline  # noqa: E402  (turns and the model's sections, written as timeline.json)
 import voices  # noqa: E402  (enrolled voices name the diarization labels)
 from analyze_meeting import chunk, read_transcript  # noqa: E402
 
@@ -506,7 +507,8 @@ def speaker_names(emb: dict, known: dict, floor: float, participants: list,
     return {**named, **learned}, learned
 
 
-def transcribe(audio: Path, language: str, participants: list | None = None) -> str:
+def transcribe(audio: Path, language: str, participants: list | None = None) -> tuple[str, list[dict]]:
+    """The transcript, and its turns with their times (none from a transcript without times)."""
     sh = os.environ.get("MEETING_SH") or str(REPO / "scripts/meeting.sh")  # the override is for tests
     asr = asr_name()
     cmd = [sh, "--transcribe-only", str(audio)]
@@ -522,7 +524,7 @@ def transcribe(audio: Path, language: str, participants: list | None = None) -> 
         raise RuntimeError("meeting.sh printed no transcript path")
     path = Path(lines[-1])
     # --transcribe-only stops before meeting.sh names the voices, so the names are put here.
-    names = {}
+    names, segments = {}, []
     if path.suffix == ".json":
         store = voices.voices_dir()
         segments = json.loads(path.read_text()).get("segments") or []
@@ -540,13 +542,15 @@ def transcribe(audio: Path, language: str, participants: list | None = None) -> 
                 log(f"voice learned: {name} ({n} sample(s))")
             except SystemExit as e:  # an unusable name or no embedding: the transcript still goes out
                 log(f"voice not learned for {name}: {e}")
-    return read_transcript(path, names)
+    return read_transcript(path, names), timeline.turns(segments, names)
 
 
-def write_results(put, folder: str, transcript: str, draft: dict) -> None:
+def write_results(put, folder: str, transcript: str, draft: dict, tl: dict | None = None) -> None:
     """The result files, `done` last so a reader never sees half of them."""
     put(folder + "transcript.txt", transcript.encode(), "text/plain")
     put(folder + "draft.json", json.dumps(draft, ensure_ascii=False, indent=2).encode(), "application/json")
+    if tl:
+        put(folder + "timeline.json", json.dumps(tl, ensure_ascii=False).encode(), "application/json")
     put(folder + "done", b"", "text/plain")
 
 
@@ -594,7 +598,7 @@ def process_folder(pod: Pod, folder: str, door: str, model: str, window: int | N
         with pod.request("GET", folder + urllib.parse.quote(meta["audio"])) as r, audio.open("wb") as f:
             shutil.copyfileobj(r, f)
         people = meta.get("participants") if isinstance(meta.get("participants"), list) else []
-        transcript = transcribe(audio, language, people)
+        transcript, turns = transcribe(audio, language, people)
     mid = meta.get("id") if isinstance(meta.get("id"), str) else ""
     parts = meeting_parts(list(folders), mid) if mid else []
     parts = parts if folder in parts else [folder]
@@ -604,10 +608,11 @@ def process_folder(pod: Pod, folder: str, door: str, model: str, window: int | N
         # better: mark the folder for good instead of downloading it again every pass.
         pod.put(folder + "failed", b"no speech in the recording\n", "text/plain")
         return "failed: no speech in the recording"
+    tl = timed(turns, language, door, model, window)
     if whole is None:
         # An empty draft: the phone shows nothing for this part, and the part heard last
         # brings the whole meeting's.
-        write_results(pod.put, folder, transcript, coerce_draft({}))
+        write_results(pod.put, folder, transcript, coerce_draft({}), tl)
         return "done, drafted with the meeting's last part"
     draft = draft_notes(whole, language, door, model, participants=people, window=window)
     # The phone drops the proposals of every part named here: one meeting, one draft.
@@ -615,8 +620,24 @@ def process_folder(pod: Pod, folder: str, door: str, model: str, window: int | N
     # When it was written: the phone reads a part it already landed again only for a later
     # draft, so a meeting drafted again (a better prompt, a fixed part) reaches it on Check.
     draft["drafted"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-    write_results(pod.put, folder, transcript, draft)
+    write_results(pod.put, folder, transcript, draft, tl)
     return "done" if len(parts) == 1 else f"done, drafted the whole meeting ({len(parts)} parts)"
+
+
+def timed(turns: list[dict], language: str, door: str, model: str, window: int | None,
+          ask_fn=ask) -> dict | None:
+    """Each part's own timeline (its times start at its own zero). The sections are a
+    nicety: a model that fails them leaves one untitled section, never the part unwritten."""
+    if not turns:
+        return None
+    lang = LANGUAGES.get(language, "the language the meeting was held in")
+    try:
+        cut = timeline.sections(turns, lang, lambda system, user: ask_fn(door, model, system, user),
+                                piece_chars(window))
+    except (ValueError, RuntimeError, OSError) as e:  # broken JSON, a refusal, the door gone
+        log(f"sections not cut: {type(e).__name__}: {e}")
+        cut = timeline.repair(None, len(turns))
+    return timeline.build(turns, cut)
 
 
 def box_model(door: str, listing: dict | None = None) -> tuple[str, int | None]:
@@ -851,6 +872,18 @@ def selftest() -> None:
     assert [p[0] for p in puts] == ["http://p/f/transcript.txt", "http://p/f/draft.json", "http://p/f/done"]
     assert [p[2] for p in puts] == ["text/plain", "application/json", "text/plain"] and puts[2][1] == b""
     assert json.loads(puts[1][1]) == {"summary": "s"}
+    puts.clear()
+    write_results(lambda u, b, c: puts.append((u, b, c)), "http://p/f/", "w", {}, {"turns": [], "sections": []})
+    assert [p[0].rsplit("/", 1)[1] for p in puts] == ["transcript.txt", "draft.json", "timeline.json", "done"]
+    # A timeline's sections are asked of the model; one that fails leaves one untitled section.
+    ts = [{"who": "Neil", "t0": 0.0, "t1": 400.0, "text": "a", "at": "Neil: a"},
+          {"who": "Alex", "t0": 401.0, "t1": 800.0, "text": "b", "at": "Alex: b"}]
+    tl = timed(ts, "en", "d", "m", None, lambda *a: {"sections": [{"from": 1, "title": "two"}]})
+    assert [(s["from"], s["title"], s["at"]) for s in tl["sections"]] == [(0, "", "Neil: a"), (1, "two", "Alex: b")], tl
+    def down(*a):
+        raise RuntimeError("the door refused")
+    assert timed(ts, "en", "d", "m", None, down)["sections"] == [{"from": 0, "title": "", "gist": "", "at": "Neil: a"}]
+    assert timed([], "en", "d", "m", None, down) is None
 
     # Credentials file: a clear exit, never a traceback, never the secret.
     tmp = Path(tempfile.mkdtemp())
@@ -881,7 +914,7 @@ def selftest() -> None:
     real, globals()["asr_name"] = asr_name, lambda: "whisperx"
     try:
         for language, want in [("fr", "--language fr"), ("mix", "--languages nl,en,fr"), ("", "--languages nl,en,fr")]:
-            transcribe(tmp / "a.webm", language)
+            assert transcribe(tmp / "a.webm", language) == ("Neil: hi", []), "a .txt transcript has no times"
             assert (tmp / "args").read_text().split(str(tmp / "a.webm"))[1].strip() == want, (language, (tmp / "args").read_text())
     finally:
         globals()["asr_name"] = real
