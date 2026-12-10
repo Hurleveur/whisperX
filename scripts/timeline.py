@@ -106,8 +106,20 @@ def sections(ts: list[dict], language: str, ask_fn, size: int) -> list[dict]:
     for start, run in groups(ts, size):
         minutes = (run[-1]["t1"] - run[0]["t0"]) / 60
         system = SECTION_PROMPT.format(n=count(minutes), first=start, language=language)
-        out += repair(ask_fn(system, numbered(run, start)), len(ts), start, start + len(run) - 1)
+        out += repair(asked(ask_fn, system, numbered(run, start)), len(ts), start, start + len(run) - 1)
     return out
+
+
+TRIES = 3  # the box model's JSON is sometimes broken (a trailing comma, 2026-12-10): asked again
+
+
+def asked(ask_fn, system: str, user: str):
+    for left in range(TRIES - 1, -1, -1):
+        try:
+            return ask_fn(system, user)
+        except ValueError:  # json.JSONDecodeError included
+            if not left:
+                raise
 
 
 def build(ts: list[dict], cut: list[dict]) -> dict:
@@ -192,6 +204,20 @@ def selftest() -> None:
     assert [s["from"] for s in cut] == [0, 2, 3, 5, 6, 8, 9], cut
     assert "first starts at turn 3" in asked[1][0] and asked[1][1].startswith("[3] A:")
     assert asked[3][1].count("\n") == 0 and "Give 1 sections" in asked[3][0], "one turn left, one section"
+    # Broken JSON is asked again, up to TRIES times, then given up.
+    calls = []
+    def flaky(system, user):
+        calls.append(1)
+        if len(calls) < TRIES:
+            raise json.JSONDecodeError("Expecting property name enclosed in double quotes", "{,}", 1)
+        return {"sections": [{"from": 0, "title": "ok"}]}
+    assert sections(long[:2], "English", flaky, 10 ** 6)[0]["title"] == "ok" and len(calls) == TRIES
+    calls.clear()
+    try:
+        sections(long[:2], "English", lambda *a: calls.append(1) or json.loads("{,}"), 10 ** 6)
+        raise AssertionError("broken every time must raise")
+    except json.JSONDecodeError:
+        assert len(calls) == TRIES
 
     tl = build(ts, [{"from": 0, "title": "t", "gist": "g"}, {"from": 2, "title": "u", "gist": ""}, {"from": 9}])
     assert tl["turns"][1] == {"who": "S1", "t0": 3.2, "t1": 4.0} and "text" not in tl["turns"][0]
