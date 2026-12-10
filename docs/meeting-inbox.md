@@ -145,10 +145,10 @@ The meetings applet in the browser uploads a recording to the owner's Solid pod,
 
 ### Running it on its own
 
-`scripts/pod-meetings.service` is a systemd user unit that keeps the worker running, so a recording uploaded from the browser gets transcribed without anyone starting anything. It assumes the repo at `~/Documents/GitHub/whisperX`; edit its paths if it lives elsewhere.
+`scripts/pod-meetings.timer` starts `scripts/pod-meetings.service` two minutes after its last pass ended. Each pass reads the inbox once (`pod_meetings.py --once`), so a recording uploaded from the browser gets transcribed without anyone starting anything. As a timer it shows in HAI OS's Background panel, with its last run, its result and Run now. The units assume the repo is at `~/Documents/GitHub/whisperX`; edit their paths if it lives elsewhere.
 
-1. Install it: `cp scripts/pod-meetings.service ~/.config/systemd/user/`, then `systemctl --user daemon-reload` and `systemctl --user enable --now pod-meetings`.
-2. Watch it: `journalctl --user -u pod-meetings -f`. A missing credentials or door file stops the worker with its reason in that log, and systemd tries again after 60 s.
+1. Install it: `cp scripts/pod-meetings.service scripts/pod-meetings.timer ~/.config/systemd/user/`, then `systemctl --user daemon-reload` and `systemctl --user enable --now pod-meetings.timer`. On HAI OS, add it to the panel with `python -m surface.jobs add pod-meetings --timer pod-meetings.timer --description "…"` (run from hai-surface).
+2. Watch it: `journalctl --user -u pod-meetings -f`. A missing credentials or door file fails the pass with its reason in that log, and the timer tries again 2 minutes later.
 3. Keep it running while nobody is logged in: `loginctl enable-linger $USER` (once; some systems ask for an admin password). Without it the service stops at logout and starts again at the next login.
 
 The service does not see a login shell's environment: the diarization's Hugging Face token has to be in the `huggingface_hub` login cache (`huggingface-cli login`), not only in a shell's `HF_TOKEN`.

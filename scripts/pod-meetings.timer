@@ -1,0 +1,10 @@
+# Starts pod-meetings.service 2 minutes after the last pass ended (and 1 minute after login).
+[Unit]
+Description=Meeting recordings from the Solid pod, every 2 minutes
+
+[Timer]
+OnStartupSec=1min
+OnUnitInactiveSec=2min
+
+[Install]
+WantedBy=timers.target

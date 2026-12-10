@@ -1,7 +1,9 @@
-# The pod worker as a systemd user service: polls the pod's meetings/inbox/ every
-# 120 s and survives logouts (with linger) and reboots. Install and run:
-#   cp scripts/pod-meetings.service ~/.config/systemd/user/
-#   systemctl --user daemon-reload && systemctl --user enable --now pod-meetings
+# One pass of the pod worker over the pod's meetings/inbox/, started every 2 minutes by
+# pod-meetings.timer, so HAI OS's Background panel shows it as a job (last run, result,
+# next run, Run now). A pass that transcribes runs as long as it needs; the timer waits
+# for it to end. Install and run:
+#   cp scripts/pod-meetings.service scripts/pod-meetings.timer ~/.config/systemd/user/
+#   systemctl --user daemon-reload && systemctl --user enable --now pod-meetings.timer
 #   journalctl --user -u pod-meetings -f
 # Assumes the repo at ~/Documents/GitHub/whisperX; edit the three paths if it lives elsewhere.
 [Unit]
@@ -10,11 +12,7 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
+Type=oneshot
 WorkingDirectory=%h/Documents/GitHub/whisperX
-ExecStart=%h/Documents/GitHub/whisperX/.venv/bin/python %h/Documents/GitHub/whisperX/scripts/pod_meetings.py
+ExecStart=%h/Documents/GitHub/whisperX/.venv/bin/python %h/Documents/GitHub/whisperX/scripts/pod_meetings.py --once
 Environment=PYTHONUNBUFFERED=1
-Restart=on-failure
-RestartSec=60
-
-[Install]
-WantedBy=default.target
