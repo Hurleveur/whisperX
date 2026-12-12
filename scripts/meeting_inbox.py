@@ -70,13 +70,19 @@ def pending(inbox: Path) -> list[Path]:
     return found
 
 
+def box_info(model: dict) -> dict:
+    """A /v1/models entry's box fields: `pronis_box` since the Pronis rename (2026-12-11), `hai_box` on a door
+    still on the release before it."""
+    return model.get("pronis_box") or model.get("hai_box") or {}
+
+
 def running_box_model(door: str, listing: dict | None = None) -> str:
     """The chat model running on the owner's box, from the door's /v1/models."""
     if listing is None:
         with urllib.request.urlopen(f"{door}/v1/models", timeout=10) as resp:
             listing = json.load(resp)
     assert listing is not None
-    running = [m["id"] for m in listing.get("data", []) if (m.get("hai_box") or {}).get("loaded")]
+    running = [m["id"] for m in listing.get("data", []) if box_info(m).get("loaded")]
     if not running:
         raise SystemExit("no chat model runs on the owner's box (unplugged, locked or none loaded)")
     return running[0]
@@ -446,10 +452,12 @@ def selftest() -> None:
         pass
     del os.environ["HAI_JOB_MODEL"]
     assert llm_env()["LLM_MODEL"] == "hai-local"
-    listing = {"data": [{"id": "local", "hai_own": {}},
-                        {"id": "box/t/a", "hai_box": {"loaded": False}},
-                        {"id": "box/t/b", "hai_box": {"loaded": True}}]}
+    # The door's listing since the Pronis rename (2026-12-11); a door still on the old release says hai_box.
+    listing = {"data": [{"id": "local", "pronis_own": {}},
+                        {"id": "box/t/a", "pronis_box": {"loaded": False}},
+                        {"id": "box/t/b", "pronis_box": {"loaded": True}}]}
     assert running_box_model("", listing) == "box/t/b"
+    assert running_box_model("", {"data": [{"id": "box/t/c", "hai_box": {"loaded": True}}]}) == "box/t/c"
     try:
         running_box_model("", {"data": listing["data"][:2]})
         raise AssertionError("nothing running on the box: the run fails, never this box's own model")

@@ -49,7 +49,7 @@ CREDS_KEYS = ("id", "secret", "pod")
 INBOX = "meetings/inbox/"
 LANGUAGES = {"nl": "Dutch", "en": "English", "fr": "French"}
 # A transcript piece per request, sized from the window of the model that runs (the door's
-# /v1/models lists it as hai_box.window). Pieces are drafted blind to each other and merged
+# /v1/models lists it as pronis_box.window). Pieces are drafted blind to each other and merged
 # from their JSON alone, which loses who said what and duplicates items, so the larger the
 # piece the better, up to what the model still reads closely.
 OUTPUT_TOKENS = 3000  # the reply's cap (max_tokens)
@@ -666,7 +666,7 @@ def box_model(door: str, listing: dict | None = None) -> tuple[str, int | None]:
             listing = json.load(resp)
     model = meeting_inbox.running_box_model(door, listing)
     rows = [m for m in listing.get("data", []) if m.get("id") == model]
-    window = (rows[0].get("hai_box") or {}).get("window") if rows else None
+    window = meeting_inbox.box_info(rows[0]).get("window") if rows else None
     return model, window if isinstance(window, int) else None
 
 
@@ -787,10 +787,11 @@ def selftest() -> None:
     sizes = [len(p) for p in even_pieces(over, piece_chars(None))]
     assert len(sizes) == 2 and abs(sizes[0] - sizes[1]) <= 2 * len(line), sizes
     assert even_pieces("", 10) == [] and "".join(even_pieces(meeting, 5000)) == meeting
-    listing = {"data": [{"id": "box/t/a", "hai_box": {"loaded": False, "window": 4096}},
-                        {"id": "box/t/b", "hai_box": {"loaded": True, "window": 131072}}]}
+    listing = {"data": [{"id": "box/t/a", "pronis_box": {"loaded": False, "window": 4096}},
+                        {"id": "box/t/b", "pronis_box": {"loaded": True, "window": 131072}}]}
     assert box_model("d", listing) == ("box/t/b", 131072)
-    listing["data"][1]["hai_box"].pop("window")
+    assert box_model("d", {"data": [{"id": "box/t/c", "hai_box": {"loaded": True, "window": 8192}}]}) == ("box/t/c", 8192)
+    listing["data"][1]["pronis_box"].pop("window")
     assert box_model("d", listing) == ("box/t/b", None)
     # An item stands only on a quote of the transcript; a bare string or an invented quote is dropped.
     said = "Neil: We'll come to that.\nAlexandre: I should make something for a timer in here, maybe."
