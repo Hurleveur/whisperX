@@ -409,18 +409,34 @@ def extract_json(reply: str):
     return json.loads(reply[start:end + 1])
 
 
-def ask(door: str, model: str, system: str, user: str) -> dict:
+WAITS = (5, 10, 20, 30, 30, 30, 30)  # about 155 s: a door restart or a model swap, waited out
+
+
+def ask(door: str, model: str, system: str, user: str, sleep=time.sleep) -> dict:
+    """One chat call. The door going away (restart, model swap: a refused or reset connection,
+    a timeout, HTTP 5xx) is waited out over WAITS, then raised as it came; a plain refusal or
+    broken JSON is not transient and raises at once."""
     live_translate.DOOR = door
     body = json.dumps({"model": model, "temperature": 0.2, "max_tokens": OUTPUT_TOKENS,
                        "chat_template_kwargs": {"enable_thinking": False},
                        "messages": [{"role": "system", "content": system},
                                     {"role": "user", "content": user}]}).encode()
-    # The door has no read timeout and queues a call behind the box's other work: one
-    # 120000-char piece took 243 s alone and over 600 s on a shared Tiiny (2026-11-26).
-    answer = live_translate.post("/v1/chat/completions", body, "application/json", timeout=1800)
-    if "error" in answer:
-        raise RuntimeError(answer["error"].get("message", "the door refused the chat request"))
-    return extract_json(answer["choices"][0]["message"]["content"])
+    for wait in (*WAITS, None):
+        try:
+            # The door has no read timeout and queues a call behind the box's other work: one
+            # 120000-char piece took 243 s alone and over 600 s on a shared Tiiny (2026-11-26).
+            answer = live_translate.post("/v1/chat/completions", body, "application/json", timeout=1800)
+            if "error" in answer:
+                message = answer["error"].get("message", "the door refused the chat request")
+                if re.fullmatch(r"HTTP 50[0234]", message) and wait is not None:
+                    sleep(wait)
+                    continue
+                raise RuntimeError(message)
+            return extract_json(answer["choices"][0]["message"]["content"])
+        except OSError:  # URLError, refused, reset, RemoteDisconnected and timeouts are all OSError
+            if wait is None:
+                raise
+            sleep(wait)
 
 
 TRIES = 3  # the box model's JSON is sometimes broken; one bad piece must not throw the others away
@@ -911,6 +927,52 @@ def selftest() -> None:
     assert [s["summary"] for s in tl["sections"]] == ["s", "s"] and tl["start"] == 7424.947, tl
     assert "start" not in timed(ts, "en", "d", "m", None, both)
     assert timed([], "en", "d", "m", None, down) is None
+
+    # A restart of the door or the box mid-call is waited out, not given up on (2026-12-12).
+    import http.client
+    real_post, naps = live_translate.post, []
+    good = {"choices": [{"message": {"content": '{"ok": 1}'}}]}
+    def door_says(*replies):
+        it = iter(replies)
+        def fake(*a, **k):
+            r = next(it)
+            if isinstance(r, Exception):
+                raise r
+            return r
+        return fake
+    try:
+        for flaw in ({"error": {"message": "HTTP 500"}}, {"error": {"message": "HTTP 503"}},
+                     ConnectionRefusedError(), http.client.RemoteDisconnected("x"), TimeoutError()):
+            naps.clear()
+            live_translate.post = door_says(flaw, flaw, good)
+            assert ask("d", "m", "s", "u", naps.append) == {"ok": 1} and len(naps) == 2, (flaw, naps)
+        live_translate.post = door_says(*[ConnectionRefusedError()] * 99)
+        naps.clear()
+        try:
+            ask("d", "m", "s", "u", naps.append)
+            raise AssertionError("a door that never comes back must raise")
+        except ConnectionRefusedError:
+            assert 120 <= sum(naps) <= 200, naps
+        live_translate.post = door_says({"error": {"message": "the model refused"}}, good)
+        naps.clear()
+        try:
+            ask("d", "m", "s", "u", naps.append)
+            raise AssertionError("a plain refusal is not transient")
+        except RuntimeError:
+            assert not naps
+        live_translate.post = door_says(good)  # a half-broken reply is the caller's re-ask, not a wait
+        live_translate.post = door_says({"choices": [{"message": {"content": "no json"}}]})
+        try:
+            ask("d", "m", "s", "u", naps.append)
+            raise AssertionError("broken JSON must raise ValueError at once")
+        except ValueError:
+            assert not naps
+    finally:
+        live_translate.post = real_post
+    # A door that stays down leaves the summaries empty and the part still written.
+    def gone(*a):
+        raise ConnectionRefusedError()
+    assert [s["summary"] for s in timed(ts, "en", "d", "m", None, gone)["sections"]] == [""]
 
     # Credentials file: a clear exit, never a traceback, never the secret.
     tmp = Path(tempfile.mkdtemp())
