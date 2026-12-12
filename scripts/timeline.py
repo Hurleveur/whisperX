@@ -7,6 +7,7 @@ starts and what to call it, since a model asked for timestamps invents them.
 
     python scripts/timeline.py --selftest
     python scripts/timeline.py --backfill <meeting id>   # a meeting the worker did before timelines
+    python scripts/timeline.py --backfill <meeting id> <part folder>   # one part only, e.g. <id>-2
     python scripts/timeline.py --summaries <meeting id>  # add section summaries, keep the sections
 """
 
@@ -169,11 +170,12 @@ def names_from(segments: list, transcript: str) -> dict:
             if "speaker" in s and ":" in line}
 
 
-def backfill(mid: str, keep: bool = False) -> int:
+def backfill(mid: str, keep: bool = False, part: str = "") -> int:
     """Write timeline.json into each finished part of one meeting, from the whisperX JSON this
     box kept (transcripts/<folder>-<audio stem>.json) and the names its transcript.txt shows.
     With `keep`, a part's sections already cut stay as they are and only get their summaries
-    and the part's `start` (its audio is fetched to read that)."""
+    and the part's `start` (its audio is fetched to read that). With `part` (a folder name such as
+    `<mid>-2`), only that part is written; the others are left as they are."""
     import pod_meetings as pm  # the worker imports this module: imported here, not at the top
 
     pod = pm.Pod(pm.load_creds(pm.CREDS_FILE))
@@ -183,6 +185,8 @@ def backfill(mid: str, keep: bool = False) -> int:
     written = 0
     for folder in pm.meeting_parts(folders, mid):
         name = pm.name_of(folder)
+        if part and name != part:
+            continue
         meta = json.loads(pod.get_bytes(folder + "meta.json"))
         local = pm.REPO / "transcripts" / f"{name}-{pm.Path(meta['audio']).stem}.json"
         try:
@@ -295,8 +299,8 @@ def selftest() -> None:
 if __name__ == "__main__":
     if "--selftest" in sys.argv:
         selftest()
-    elif len(sys.argv) == 3 and sys.argv[1] == "--backfill":
-        sys.exit(backfill(sys.argv[2]))
+    elif len(sys.argv) in (3, 4) and sys.argv[1] == "--backfill":
+        sys.exit(backfill(*sys.argv[2:3], part=sys.argv[3] if len(sys.argv) == 4 else ""))
     elif len(sys.argv) == 3 and sys.argv[1] == "--summaries":
         sys.exit(backfill(sys.argv[2], keep=True))
     else:
