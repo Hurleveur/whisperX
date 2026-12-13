@@ -27,7 +27,7 @@ import urllib.request
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
-DOOR_FILE = Path.home() / ".config/hai/door"  # one line: the owner door's https URL
+DOOR_FILE = Path.home() / ".config/pronis/door"  # one line: the owner door's https URL
 #: The tier hai-os ships this job on (background/jobs.toml): whichever model the box runs.
 ANY_BOX = "ctx-any-local"
 TRANSCRIPTS = REPO / "transcripts"  # where meeting.sh writes
@@ -39,9 +39,15 @@ MIN_AGE_S = 120
 STAMP = re.compile(r"(\d{4})-(\d\d)-(\d\d)[ _T](\d\d)[_:.h-]?(\d\d)")
 
 
+def _env(name: str) -> str:
+    """`PRONIS_<name>`, as the Pronis runner sets it since its rename (2026-12-11), else `HAI_<name>` from a
+    runner or a person's setting still on the old name."""
+    return os.environ.get(f"PRONIS_{name}") or os.environ.get(f"HAI_{name}", "")
+
+
 def recordings_root() -> Path:
-    default = "~/Documents/GitHub/hai-os/.hai-shared/recordings"
-    return Path(os.environ.get("HAI_RECORDINGS") or default).expanduser()
+    default = "~/Documents/GitHub/pronis/.hai-shared/recordings"
+    return Path(_env("RECORDINGS") or default).expanduser()
 
 
 def inbox_dir() -> Path | None:
@@ -97,7 +103,7 @@ def llm_env() -> dict[str, str]:
     # Tailscale identity: no bearer token goes there, the transcript never leaves his
     # machines, and unlike hai-context's own `any-local` it never falls back to this
     # box's CPU model, so a box that is off fails the run and the next one retries.
-    picked = env.get("HAI_JOB_MODEL", "")
+    picked = _env("JOB_MODEL")
     if picked.startswith("box/") or picked == ANY_BOX:
         door = DOOR_FILE.read_text().strip().rstrip("/")
         env.setdefault("LLM_API", "openai")
@@ -112,7 +118,7 @@ def llm_env() -> dict[str, str]:
     env.setdefault("LLM_API", "openai")
     env.setdefault("LLM_HOST", "http://127.0.0.1:18701/v1")
     env.setdefault("LLM_MODEL", "hai-local")
-    env.setdefault("LLM_TOKEN_FILE", str(Path("~/.config/hai/tokens/scheduler").expanduser()))
+    env.setdefault("LLM_TOKEN_FILE", str(Path("~/.config/pronis/tokens/scheduler").expanduser()))
     # Drafted on hai-context's `meeting` cloud purpose (a ZDR Gemma, metered under the
     # owner's caps): the local 4B model invented the claims beside real quotes. Set
     # LLM_ESCALATE to an empty string to keep the transcript on the box.
@@ -376,7 +382,7 @@ def archive(audio: Path, out: Path) -> None:
 def report(line: str) -> None:
     """One line for the hai-os runner's quiet "finished" notice (`HAI_JOB_REPORT`);
     nothing when run by hand."""
-    path = os.environ.get("HAI_JOB_REPORT")
+    path = _env("JOB_REPORT")
     if path:
         with open(path, "a", encoding="utf-8") as f:
             f.write(line + "\n")
@@ -390,7 +396,7 @@ def main() -> int:
     if not inbox.is_dir():
         print(f"FAILED: the meetings folder {inbox} does not exist", file=sys.stderr)
         return 1
-    root, me = recordings_root(), os.environ.get("HAI_HOSTNAME") or socket.gethostname()
+    root, me = recordings_root(), _env("HOSTNAME") or socket.gethostname()
     todo, failed = [], 0
     for audio in pending(inbox):
         try:
@@ -440,18 +446,21 @@ def selftest() -> None:
     global DOOR_FILE
     DOOR_FILE = tmp / "door"
     DOOR_FILE.write_text("https://door.example:1/\n")
-    os.environ["HAI_JOB_MODEL"] = "box/tiiny/Qwen/Qwen3.6-35B-A3B"
+    os.environ["PRONIS_JOB_MODEL"] = "box/tiiny/Qwen/Qwen3.6-35B-A3B"
     env = llm_env()
     assert (env["LLM_HOST"], env["LLM_MODEL"]) == ("https://door.example:1/v1", "box/tiiny/Qwen/Qwen3.6-35B-A3B")
     assert env["LLM_TOKEN_FILE"] == env["LLM_ESCALATE"] == "", "no token to the door, no cloud"
-    os.environ["HAI_JOB_MODEL"] = "sonnet"
+    os.environ["PRONIS_JOB_MODEL"] = "sonnet"
     try:
         llm_env()
         raise AssertionError("a pick it cannot use is refused, not ignored")
     except SystemExit:
         pass
-    del os.environ["HAI_JOB_MODEL"]
+    del os.environ["PRONIS_JOB_MODEL"]
     assert llm_env()["LLM_MODEL"] == "hai-local"
+    os.environ["HAI_JOB_MODEL"] = "box/t/old"  # a runner still on the old name
+    assert llm_env()["LLM_MODEL"] == "box/t/old"
+    del os.environ["HAI_JOB_MODEL"]
     # The door's listing since the Pronis rename (2026-12-11); a door still on the old release says hai_box.
     listing = {"data": [{"id": "local", "pronis_own": {}},
                         {"id": "box/t/a", "pronis_box": {"loaded": False}},
@@ -488,8 +497,8 @@ def selftest() -> None:
     os.environ["MEETINGS_INBOX"] = str(tmp / "missing")
     assert main() == 1 and calls == []
     os.environ["MEETINGS_INBOX"] = str(inbox)
-    os.environ["HAI_RECORDINGS"], os.environ["HAI_HOSTNAME"] = str(root), "me"
-    os.environ["HAI_JOB_REPORT"] = str(tmp / "report.txt")
+    os.environ["PRONIS_RECORDINGS"], os.environ["PRONIS_HOSTNAME"] = str(root), "me"
+    os.environ["PRONIS_JOB_REPORT"] = str(tmp / "report.txt")
     epoch = note_name(inbox / "m [1].m4a")  # no date in the name: from the mtime, pinned to the epoch
     st = time.strftime("%Y-%m-%d %H_%M", time.localtime(0))  # what a name without one is stamped with
     assert main() == 1  # bad.wav failed, the others were still done

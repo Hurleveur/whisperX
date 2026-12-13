@@ -119,8 +119,8 @@ def request(prompt: str, args, images: list[pathlib.Path] = (), limit: int = 600
     if args.api == "openai" and getattr(args, "escalate", ""):
         # hai-context's cloud lane: it picks the pinned model for this purpose, meters it
         # and caps the answer; the `model` in the body is not what answers.
-        headers["x-hai-escalate"] = args.escalate
-        headers["x-hai-escalate-reason"] = "meeting notes from a transcript"
+        headers["x-pronis-escalate"] = args.escalate
+        headers["x-pronis-escalate-reason"] = "meeting notes from a transcript"
     return urllib.request.Request(url, json.dumps(body).encode(), headers)
 
 
@@ -731,12 +731,12 @@ def selftest() -> None:
     tok.write_text("s3cret\n")
     ns.token_file = tok
     assert request("p", ns).get_header("Authorization") == "Bearer s3cret"
-    assert not request("p", ns).has_header("X-hai-escalate")
+    assert not request("p", ns).has_header("X-pronis-escalate")
     ns.escalate = "meeting"
-    assert request("p", ns).get_header("X-hai-escalate") == "meeting"
+    assert request("p", ns).get_header("X-pronis-escalate") == "meeting"
     ns.api = "ollama"  # ollama never gets the token, nor the cloud lane
     assert not request("p", ns).has_header("Authorization")
-    assert not request("p", ns).has_header("X-hai-escalate")
+    assert not request("p", ns).has_header("X-pronis-escalate")
     assert strip_think("<think>hmm</think>\n## Summary") == "## Summary"
     assert strip_think("## Summary\n<think>cut off mid-tho") == "## Summary"
     assert strip_think(" plain ") == "plain"

@@ -32,7 +32,7 @@ Options (must come before the audio file):
 Environment:
   ASR              whisperx (default where nvidia-smi sees a GPU) or tiiny
                    (default elsewhere: scripts/tiiny_transcribe.py, door URL in
-                   ~/.config/hai/door)
+                   ~/.config/pronis/door)
   WHISPER_MODEL    whisper model (default: auto: on a GPU, large-v3-turbo when
                    the recording is English, --language en or heard so in its
                    first minutes, else large-v3; without a GPU large-v3-turbo)

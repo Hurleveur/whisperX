@@ -32,7 +32,7 @@ from pathlib import Path
 import urllib.error
 import urllib.request
 
-DOOR_FILE = Path.home() / ".config/hai/door"  # one line: the owner door's https URL
+DOOR_FILE = Path.home() / ".config/pronis/door"  # one line: the owner door's https URL
 DOOR = ""  # set from --door or DOOR_FILE when the script starts
 # One request at a time: a transcription and a translation in flight together took 8 to 40 s
 # each on the Tiiny, one after the other 3.4 s and 1 to 2 s (2026-11-09)

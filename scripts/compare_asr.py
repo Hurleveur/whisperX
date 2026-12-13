@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Turbo, large-v3 and the Tiiny on the same stretch of a recording, minute by minute, with the
 seconds each one took. Run on a machine with a CUDA GPU (the home laptop), with the whisperX
-venv's python; the Tiiny is asked through the owner door (~/.config/hai/door).
+venv's python; the Tiiny is asked through the owner door (~/.config/pronis/door).
 
 All three hear the same clips, cut as the live captions and tiiny_transcribe.py cut them, and
 Whisper holds to --language as the live captions do. whisperX in meeting.sh hears the whole file

@@ -12,9 +12,9 @@ except a recording with no speech, which gets a `failed` file and is left alone.
     python scripts/pod_meetings.py [--once] [--interval 120]
     python scripts/pod_meetings.py --selftest
 
-Needs `~/.config/hai/pod-meetings.json` (keys id, secret, pod, issuer; or pod plus `from`, the
+Needs `~/.config/pronis/pod-meetings.json` (keys id, secret, pod, issuer; or pod plus `from`, the
 Obsidian Solid sync plugin's data.json, whose client credential is then used) and the door
-file `~/.config/hai/door`. The secret and the access token are never printed or logged.
+file `~/.config/pronis/door`. The secret and the access token are never printed or logged.
 Standard library only: the DPoP proofs are signed with the small P-256 code below, because
 the venv carries no crypto package.
 """
@@ -44,7 +44,7 @@ import voices  # noqa: E402  (enrolled voices name the diarization labels)
 from analyze_meeting import chunk, read_transcript  # noqa: E402
 
 REPO = Path(__file__).resolve().parent.parent
-CREDS_FILE = Path.home() / ".config/hai/pod-meetings.json"
+CREDS_FILE = Path.home() / ".config/pronis/pod-meetings.json"
 CREDS_KEYS = ("id", "secret", "pod")
 INBOX = "meetings/inbox/"
 LANGUAGES = {"nl": "Dutch", "en": "English", "fr": "French"}
