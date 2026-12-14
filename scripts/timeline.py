@@ -206,11 +206,15 @@ def backfill(mid: str, keep: bool = False, part: str = "") -> int:
             lang = pm.LANGUAGES.get(meta.get("language", ""), "the language the meeting was held in")
             tl = build(ts, summarize(ts, cut, lang, lambda system, user: pm.ask(door, model, system, user),
                                      pm.piece_chars(window)))
-            with pm.tempfile.TemporaryDirectory(prefix="pod-meetings-") as tmp:
-                audio = pm.Path(tmp) / pm.Path(meta["audio"]).name
-                with pod.request("GET", folder + pm.urllib.parse.quote(meta["audio"])) as r, audio.open("wb") as f:
-                    pm.shutil.copyfileobj(r, f)
-                start = pm.audio_start(audio)
+            kept = pm.archived_at(folder, meta)  # a heard part's recording leaves the pod for this archive
+            if kept.exists():
+                start = pm.audio_start(kept)
+            else:
+                with pm.tempfile.TemporaryDirectory(prefix="pod-meetings-") as tmp:
+                    audio = pm.Path(tmp) / pm.Path(meta["audio"]).name
+                    with pod.request("GET", folder + pm.urllib.parse.quote(meta["audio"])) as r, audio.open("wb") as f:
+                        pm.shutil.copyfileobj(r, f)
+                    start = pm.audio_start(audio)
             if start is not None:
                 tl["start"] = start
         else:

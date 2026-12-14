@@ -27,6 +27,7 @@ import os
 import re
 import secrets
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -603,6 +604,8 @@ def process_folder(pod: Pod, folder: str, door: str, model: str, window: int | N
     if "meta.json" in names:
         meta = json.loads(pod.get_bytes(folder + "meta.json"))
     verdict = decide(meta, names)
+    if verdict == "skip: done" and isinstance(meta, dict) and meta.get("audio") in names:
+        return f"{verdict}, {archive_audio(pod, folder, meta)}"
     if verdict != "process":
         return verdict
     # meeting.sh keeps transcripts/<audio stem>.json and skips a stem it has seen: the folder
@@ -639,6 +642,44 @@ def process_folder(pod: Pod, folder: str, door: str, model: str, window: int | N
     draft["drafted"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     write_results(pod.put, folder, transcript, draft, tl)
     return "done" if len(parts) == 1 else f"done, drafted the whole meeting ({len(parts)} parts)"
+
+
+SAFE_NAME = re.compile(r"\w[\w.-]*")  # the phone's own key and audio names; never "..", never a slash
+DAY = re.compile(r"\d{4}-\d{2}-\d{2}")
+
+
+def archived_at(folder: str, meta: dict) -> Path:
+    """Where a heard part's recording is kept off the pod: the Pronis recordings archive, the one
+    meeting_inbox.py keeps the team's in, as `<host>/<date> <inbox folder>/<audio name>`."""
+    key, audio = name_of(folder), meta.get("audio")
+    if not SAFE_NAME.fullmatch(key) or not isinstance(audio, str) or not SAFE_NAME.fullmatch(audio):
+        raise ValueError(f"not a name to keep a recording under: {key!r} {audio!r}")
+    day = meta.get("date") if isinstance(meta.get("date"), str) and DAY.fullmatch(meta["date"]) else ""
+    host = meeting_inbox._env("HOSTNAME") or socket.gethostname()
+    return meeting_inbox.recordings_root() / host / f"{day} {key}".strip() / audio
+
+
+def archive_audio(pod: Pod, folder: str, meta: dict) -> str:
+    """A heard part's recording copied into the archive, then deleted from the pod: the pod held
+    the only copy of every recording, 975 MiB of them by 2026-12-14. Deleted only once the copy
+    holds exactly the bytes the pod says it has; anything less raises and the pod keeps it."""
+    target, url = archived_at(folder, meta), folder + urllib.parse.quote(meta["audio"])
+    with pod.request("HEAD", url) as r:
+        size = int(r.headers.get("Content-Length") or -1)
+    if size < 0:
+        raise OSError(f"the pod gave no size for {url}: kept there")
+    if not (target.exists() and target.stat().st_size == size):
+        target.parent.mkdir(parents=True, exist_ok=True)
+        part = target.with_name(target.name + ".part")
+        with pod.request("GET", url) as r, part.open("wb") as f:
+            shutil.copyfileobj(r, f)
+        if part.stat().st_size != size:
+            part.unlink()
+            raise OSError(f"{url}: the copy is not the {size} bytes the pod has, kept there")
+        part.replace(target)
+    with pod.request("DELETE", url):
+        pass
+    return f"recording archived to {target}, deleted from the pod"
 
 
 def audio_start(path: Path) -> float | None:
@@ -883,6 +924,55 @@ def selftest() -> None:
     assert decide(meta, {"meta.json"}).startswith("skip"), "audio still uploading"
     assert decide({"audio": 5}, {"meta.json"}).startswith("skip")
     assert decide(meta, {"meta.json", "rec.webm", "failed"}) == "skip: failed"
+
+    # A heard part's recording leaves the pod only once a full copy is in the archive (2026-12-14:
+    # 975 MiB of heard recordings sat in the pod, its only copy).
+    class FakeResp:
+        def __init__(self, body: bytes, length: int | None):
+            self._b, self.headers = body, {} if length is None else {"Content-Length": str(length)}
+        def read(self, n=-1):
+            out, self._b = (self._b, b"") if n < 0 else (self._b[:n], self._b[n:])
+            return out
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            return False
+    class FakePod:
+        def __init__(self, body: bytes, length: int | None):
+            self.body, self.length, self.calls = body, length, []
+        def request(self, method, url, *a, **k):
+            self.calls.append(method)
+            return FakeResp(self.body if method == "GET" else b"", self.length)
+    saved = {k: os.environ.get(k) for k in ("PRONIS_RECORDINGS", "PRONIS_HOSTNAME")}
+    with tempfile.TemporaryDirectory() as tmp:
+        os.environ["PRONIS_RECORDINGS"], os.environ["PRONIS_HOSTNAME"] = tmp, "box"
+        meta = {"audio": "audio.webm", "date": "2026-12-12"}
+        target = Path(tmp) / "box" / "2026-12-12 mmx-2" / "audio.webm"
+        assert archived_at("http://p/inbox/mmx-2/", meta) == target
+        assert archived_at("http://p/inbox/mmx/", {"audio": "a.webm", "date": "../x"}).parent.name == "mmx"
+        for bad_folder, bad_audio in (("http://p/inbox/..%2F/", "a.webm"), ("http://p/inbox/m/", "../a.webm")):
+            try:
+                archived_at(bad_folder, {"audio": bad_audio})
+                raise AssertionError(f"a pod name picked a path: {bad_folder} {bad_audio}")
+            except ValueError:
+                pass
+        pod = FakePod(b"sound" * 1000, 5000)
+        assert "archived" in archive_audio(pod, "http://p/inbox/mmx-2/", meta)
+        assert target.read_bytes() == b"sound" * 1000 and pod.calls == ["HEAD", "GET", "DELETE"], pod.calls
+        pod = FakePod(b"other", 5000)  # already archived at the pod's size: nothing fetched again
+        archive_audio(pod, "http://p/inbox/mmx-2/", meta)
+        assert pod.calls == ["HEAD", "DELETE"] and target.read_bytes() == b"sound" * 1000, pod.calls
+        target.unlink()
+        for body, length in ((b"cut", 5000), (b"sound", None)):  # a short download, or a size nobody stated
+            pod = FakePod(body, length)
+            try:
+                archive_audio(pod, "http://p/inbox/mmx-2/", meta)
+                raise AssertionError("deleted from the pod without a checked copy")
+            except OSError:
+                pass
+            assert "DELETE" not in pod.calls and not target.exists(), pod.calls
+    for k, v in saved.items():
+        os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
 
     # A paused meeting: its folders in the order sent, then one transcript once every part is heard.
     ib = "http://p/inbox/"
