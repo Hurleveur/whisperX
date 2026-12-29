@@ -9,8 +9,8 @@ Tiiny), with no speaker labels, so a CPU never transcribes. The draft runs on th
 chat model either way, reached through the HAI OS owner door.
 
 1. **Choose the folder, on one box.** Set `MEETINGS_INBOX` to the folder's path in the
-   job's environment. Under hai-os that is this machine's `background/jobs.local.toml`
-   (gitignored, never synced). The cockpit's Background panel sets it: type the path in
+   job's environment. Under Pronis that is this machine's `~/.config/pronis/jobs.local.toml`
+   (never synced). The cockpit's Background panel sets it: type the path in
    the **folder** box on the `meeting-inbox` row. By hand, the file reads:
 
        [jobs.meeting-inbox.env]
