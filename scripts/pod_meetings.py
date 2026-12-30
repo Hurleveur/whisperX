@@ -440,6 +440,14 @@ def ask(door: str, model: str, system: str, user: str, sleep=time.sleep) -> dict
             sleep(wait)
 
 
+def summary_rank(summary: str, words: int) -> tuple[bool, int]:
+    """(whole, its words): whole ends a sentence and has at least half the `words` asked. A short
+    talk (90 words asked) may well take less, so there only the ending counts."""
+    count = len(summary.split())
+    ended = summary.rstrip("\"'”’»)*_ ").endswith((".", "!", "?", "…"))
+    return ended and (words <= 90 or count * 2 >= words), count
+
+
 TRIES = 3  # the box model's JSON is sometimes broken; one bad piece must not throw the others away
 
 
@@ -450,15 +458,23 @@ def draft_notes(transcript: str, language: str, door: str, model: str, ask_fn=as
     people = [p.strip() for p in participants or [] if isinstance(p, str) and p.strip()]
     lead = f"Participants: {', '.join(people)}.\n\nTranscript:\n" if people else ""
 
-    def asked(system: str, user: str, source: str | None) -> dict:
+    def asked(system: str, user: str, source: str | None, words: int) -> dict:
+        best = None
         for left in range(TRIES - 1, -1, -1):
             try:
-                return coerce_draft(ask_fn(door, model, system, user), source, people)
+                got = coerce_draft(ask_fn(door, model, system, user), source, people)
             except ValueError:  # json.JSONDecodeError included: asked again, the same piece alone
-                if not left:
+                if not left and best is None:
                     raise
+                continue
+            if best is None or summary_rank(got["summary"], words) > summary_rank(best["summary"], words):
+                best = got
+            if summary_rank(best["summary"], words)[0]:
+                break
+            log(f"summary of {len(got['summary'].split())} words for {words}, or cut off: {left} tries left")
+        return best
 
-    parts = [asked(DRAFT_PROMPT.format(language=lang, **draft_size(len(c))), lead + c, c)
+    parts = [asked(DRAFT_PROMPT.format(language=lang, **draft_size(len(c))), lead + c, c, draft_size(len(c))["words"])
              for c in even_pieces(transcript, piece_chars(window))]
     if len(parts) == 1:
         return parts[0]
@@ -466,7 +482,7 @@ def draft_notes(transcript: str, language: str, door: str, model: str, ask_fn=as
         return coerce_draft({})
     # The pieces' items are already checked against their own text; the merge only rewords them.
     return asked(COMBINE_PROMPT.format(language=lang, **draft_size(len(transcript))),
-                 "\n\n".join(json.dumps(p, ensure_ascii=False) for p in parts), None)
+                 "\n\n".join(json.dumps(p, ensure_ascii=False) for p in parts), None, draft_size(len(transcript))["words"])
 
 
 def asr_name() -> str:
@@ -483,6 +499,10 @@ MIN_SHARE = 0.05  # a label with fewer of the lines is a stray split of diarizat
 # A participant's enrolled voice through a phone scored 0.48-0.59 in five meetings (2026-11-23,
 # laptop-enrolled), every other voice 0.30 at most: closest by this much is that person.
 NEAR, MARGIN = 0.45, 0.2
+# An enrolled person nobody listed takes a listed one's voice only this far ahead of it. Two
+# alike voices, Neil and Nico: Neil through a phone scored 0.08-0.11 higher as Nico
+# (2026-12-30), Nico himself 0.20-0.42 higher (2026-11-23, 2026-11-26).
+UNLISTED_LEAD = 0.15
 
 
 def same_person(a: str, b: str) -> bool:
@@ -496,26 +516,41 @@ def same_person(a: str, b: str) -> bool:
 
 def speaker_names(emb: dict, known: dict, floor: float, participants: list,
                   lines: dict | None = None) -> tuple[dict[str, str], dict[str, str]]:
-    """({label: name}, {label: name} learned). The voices enrolled on this box first
-    (voices.match); then, when exactly one label of any weight (MIN_SHARE of the lines) and
-    exactly one of the meeting's participants are left, that label is that person, and is
+    """({label: name}, {label: name} learned). The enrolled voices of the participants first
+    (voices.match), then those of anyone else enrolled on this box; then, when exactly one label
+    of any weight (MIN_SHARE of the lines) and exactly one of the meeting's participants are
+    left, that label is that person, and is
     returned as learned so its voice can be enrolled. Any other leftover keeps its SPEAKER_NN:
     a wrong name in the notes, or in the voices, is worse than none.
-    Between the two, a participant whose voice is enrolled but heard through another
+    Before anyone unlisted, a participant whose voice is enrolled but heard through another
     microphone (under `floor`) is the one real label clearly closest to it (NEAR, MARGIN
     ahead of the next), and is learned too, so that microphone's voice is known next time."""
-    named = voices.match(emb, known, floor)
     total = sum((lines or {}).values())
     real = [lab for lab in emb if not total or (lines or {}).get(lab, 0) / total >= MIN_SHARE]
     people = {p.strip().casefold(): p.strip() for p in reversed(participants) if isinstance(p, str) and p.strip()}
     learned = {}
+
+    def score(label: str, name: str) -> float:
+        return max((voices.cosine(emb[label], s) for s in known[name]), default=0.0)
+
+    listed = [n for n in known if any(same_person(k, n.casefold()) for k in people)]
+    others = [n for n in known if n not in listed]
+
+    def is_other(label: str) -> bool:
+        """Clearly someone enrolled who is not on the list."""
+        best = max((score(label, n) for n in others), default=0.0)
+        return best >= floor and best - max((score(label, n) for n in listed), default=0.0) >= UNLISTED_LEAD
+
+    ours = {lab: v for lab, v in emb.items() if not is_other(lab)}
+    named = voices.match(ours, {n: known[n] for n in listed}, floor)
     for k in people:
         for name, samples in known.items():
             if not samples or name in named.values() or not same_person(k, name.casefold()):
                 continue
-            near = sorted(((max(voices.cosine(emb[lab], s) for s in samples), lab) for lab in real if lab not in named), reverse=True)
+            near = sorted(((score(lab, name), lab) for lab in real if lab in ours and lab not in named), reverse=True)
             if near and near[0][0] >= NEAR and (len(near) == 1 or near[0][0] - near[1][0] >= MARGIN):
                 named[near[0][1]] = learned[near[0][1]] = name
+    named |= voices.match({lab: v for lab, v in emb.items() if lab not in named}, {n: known[n] for n in others}, floor)
     taken = {n.casefold() for n in named.values()}
     left_people = [p for k, p in people.items() if not any(same_person(k, t) for t in taken)]
     left_labels = [lab for lab in real if lab not in named]
@@ -817,9 +852,10 @@ def selftest() -> None:
         "summary", "next", "agreements", "lessons", "nuggets"}
     assert len(coerce_draft({"summary": "s" * 9999})["summary"]) == SUMMARY_MAX
     assert extract_json('Here:\n```json\n{"summary": "x"}\n```') == {"summary": "x"}
+    full = "word " * 600 + "end."  # long enough for any meeting: never asked again
     # A long transcript is asked in pieces, then combined once.
     calls = []
-    fake = lambda door, model, system, user: (calls.append((system, user)), {"summary": "s", "next": [user[:1]]})[1]
+    fake = lambda door, model, system, user: (calls.append((system, user)), {"summary": full, "next": [user[:1]]})[1]
     draft_notes("a\n" * piece_chars(None), "fr", "d", "m", fake)
     assert len(calls) == 3 and "French" in calls[0][0] and calls[-1][0].startswith("Below are"), len(calls)
     calls.clear()
@@ -852,7 +888,7 @@ def selftest() -> None:
     assert box_model("d", listing) == ("box/t/b", None)
     # An item stands only on a quote of the transcript; a bare string or an invented quote is dropped.
     said = "Neil: We'll come to that.\nAlexandre: I should make something for a timer in here, maybe."
-    reply = {"summary": "s", "next": [
+    reply = {"summary": full, "next": [
         {"text": "Alexandre could add a timer", "quote": "I should make something for a TIMER in here"},
         {"text": "invented", "quote": "the .nc domain was cancelled in 1993"},
         {"text": "too short", "quote": "a"}, "a bare string"]}
@@ -863,7 +899,7 @@ def selftest() -> None:
     # A quote may run over one speaker's consecutive lines, or skip words with "...": its
     # parts are each found once the speaker labels are out (2026-11-23: 9 of 10 items dropped).
     said = "Neil: So the chapter definition.\nNeil: I'm defining the elements.\nSPEAKER_01: Yes, the red flag."
-    reply = {"summary": "s", "agreements": [
+    reply = {"summary": full, "agreements": [
         {"text": "over two lines", "quote": "So the chapter definition. I'm defining the elements."},
         {"text": "with a gap", "quote": "So the chapter definition ... the red flag"},
         {"text": "one part invented", "quote": "So the chapter definition … the green flag"},
@@ -875,7 +911,7 @@ def selftest() -> None:
     said = ("Neil: I know what I need to do next, generate the menu.\n"
             "Neil: Alexandre, can you send the roadmap to me?\nAlexandre: Sure.\n"
             "SPEAKER_02: I will book the room.")
-    reply = {"summary": "s", "next": [
+    reply = {"summary": full, "next": [
         {"text": "Generate the menu", "quote": "what I need to do next, generate the menu"},
         {"text": "Send the roadmap", "owner": "Alex", "quote": "can you send the roadmap"},
         {"text": "Book the room", "quote": "I will book the room"},
@@ -884,11 +920,11 @@ def selftest() -> None:
     assert d["next"] == ["Neil: Generate the menu", "Alexandre: Send the roadmap", "Book the room",
                          "Neil: Review it"], d
     # A quote copied with its line's label, as the model often does, is still found.
-    reply = {"summary": "s", "agreements": [
+    reply = {"summary": full, "agreements": [
         {"text": "Roadmap", "quote": "Neil: Alexandre, can you send ... Alexandre: Sure."}]}
     assert draft_notes(said, "en", "d", "m", lambda *a: reply)["agreements"] == ["Roadmap"]
     # A nugget stands only as words said, whole: reworded, stitched with "..." or too short is dropped.
-    reply = {"summary": "s", "nuggets": [
+    reply = {"summary": full, "nuggets": [
         "I know what I need to do next, generate the menu.", "I know what I need to do, generate the menu.",
         "I know what I need ... the menu", "Neil: Alexandre, can you send the roadmap to me?", "Sure.",
         {"text": "Alexandre: Sure. SPEAKER_02: I will book", "quote": "x"}]}
@@ -906,9 +942,20 @@ def selftest() -> None:
             broken[0] += 1
             return json.loads("{broken")
         broken[0] = 0
-        return {"summary": "s"}
-    assert draft_notes("a\n" * piece_chars(None), "fr", "d", "m", flaky)["summary"] == "s"
+        return {"summary": full}
+    assert draft_notes("a\n" * piece_chars(None), "fr", "d", "m", flaky)["summary"] == full
     assert len(calls) == 2 * TRIES + 1, len(calls)
+    # A summary that stops mid-sentence or far under the length asked is asked again, and the
+    # best of the tries is kept (2026-12-30: 190 of 540 words, ending "was not deep and").
+    long_one = "a line of talk\n" * 2500  # 2 paragraphs, 180 words asked
+    whole_one = "They settled the plan. " * 30
+    for bad in ("They settled the plan. " * 30 + "The next layer was not deep and", "Short."):
+        replies = [{"summary": bad}, {"summary": whole_one}]
+        got = draft_notes(long_one, "en", "d", "m", lambda *a: replies.pop(0), window=131072)
+        assert got["summary"] == whole_one.strip() and not replies, got["summary"][-60:]
+    replies = [{"summary": "Short."}, {"summary": "They settled the plan. " * 8 + "and"}, {"summary": "No."}]
+    got = draft_notes(long_one, "en", "d", "m", lambda *a: replies.pop(0), window=131072)
+    assert got["summary"].startswith("They settled") and not replies, "never lost for being short"
     try:
         draft_notes("short", "nl", "d", "m", lambda *a: json.loads("{"))
         raise AssertionError("a piece broken every time must fail the draft")
@@ -1128,6 +1175,19 @@ def selftest() -> None:
     assert sn({"S0": other3, "S1": [0.3, 0.0, 0.954]}, {"Alexandre": [me3]}, 0.7, ["Alex", "Neil"]) == ({}, {})
     # Not a participant of this meeting: an enrolled voice is never placed by closeness.
     assert sn({"S0": phone3, "S1": other3}, {"Alexandre": [me3]}, 0.7, ["Neil", "Ann"]) == ({}, {})
+    # Someone enrolled who is not on the list scores a little higher (2026-12-30: Neil through the
+    # phone, 0.71 as himself and 0.79 as the absent Nico): the person listed is the one there.
+    def voice(alex, neil, nico):  # a voice scoring these against three enrolled ones
+        return [alex, neil, nico, max(0.0, 1 - alex**2 - neil**2 - nico**2) ** 0.5]
+    three = {"Alexandre": [[1.0, 0, 0, 0]], "Neil": [[0, 1.0, 0, 0]], "Nico": [[0, 0, 1.0, 0]]}
+    room = {"S0": voice(0.88, 0.3, 0.3), "S1": voice(0.1, 0.64, 0.74)}
+    assert sn(room, three, 0.7, ["Alex", "Neil"]) == ({"S0": "Alexandre", "S1": "Neil"}, {"S1": "Neil"})
+    assert sn(room, three, 0.6, ["Alex", "Neil"]) == ({"S0": "Alexandre", "S1": "Neil"}, {})
+    # The same voice with nobody listed goes to the closest, as before.
+    assert sn(room, three, 0.7, [])[0] == {"S0": "Alexandre", "S1": "Nico"}
+    # Clearly the unlisted person (2026-11-23: 0.58 as Neil, 0.85 as Nico): Nico dropped in.
+    room = {"S0": voice(0.88, 0.3, 0.3), "S1": voice(0.1, 0.5, 0.85)}
+    assert sn(room, three, 0.7, ["Alex", "Neil"]) == ({"S0": "Alexandre", "S1": "Nico"}, {})
     # Everyone already known: nothing learned twice.
     assert sn({"S0": me, "S1": other}, {"Alex": [me], "Neil": [other]}, 0.7, ["Alex", "Neil"])[1] == {}
     print("ok")
