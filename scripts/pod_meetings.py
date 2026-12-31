@@ -109,6 +109,25 @@ DRAFT_PROMPT = (
     " reworded, shortened, translated or stitched together from two places."
     " In the other lists, fewer, sure items beat many: a list with nothing certain to say is []."
 )
+# Next steps in a request of their own: asked beside a summary and four other lists, the box model gave
+# tasks to whoever asked for them and left out the thing the meeting was mostly about (2026-12-30).
+STEPS_PROMPT = """You list what is left to do after a meeting, from its transcript. The transcript comes from speech recognition: words are misheard, and a line often carries the wrong speaker's label. Work out who is meant from what is said, not from the label alone. Never invent what was not said. Write in {language}.
+
+First "main": the two or three things of their common work the people spent the most time imagining, designing or explaining to each other, over the whole transcript, the middle and the end as much as the beginning; never a person's own job, money or health. For each: "subject", in a few words that name the thing itself; "quote", a few exact words about it, copied letter for letter from one line; "left", the task of making, writing or deciding it, as a "text" below, or "" when it was only talk.
+
+Then "steps": each thing somebody still has to do, in this order:
+- "quote": a few exact words of the transcript it rests on, copied letter for letter, from one line.
+- "how": "taken" when the person who will do it says so ("I'll send it"); "asked" when one person asks or tells another to do it ("you buy it", "can you look"); "wanted" when they want it to exist or be done and nobody says who does it.
+- "why_owner": in a few words, how you know who does it. When it is asked, the one asked does it, never the one asking. "Ask Peter for a date" is a task for the one who will ask, not for Peter.
+- "owner": that person's name, as the participants line or the transcript writes it, or "" when the words do not tell. "" is a good answer: a wrong name is worse than none.
+- "text": the task in one plain sentence that makes sense to somebody who was not there: a verb, what exactly, and for whom or by when if said. Name the thing itself, not "it" or "the system". Without the owner's name.
+- "weight": 3 when the meeting was largely about it or something else waits for it, 2 when it is a clear task for the people's common work, 1 when it is small, private to one person or was said in passing.
+
+A task they dropped, already did during the meeting, or only considered and turned down is not a step. Something a person does anyway, or a question they merely talked about, is not one either. A choice the group still has to make is one only when somebody takes on a part of it (to ask, to look up, to prepare). Say one task once, and at most ten.
+
+Reply with one JSON object and nothing else: {{"main": [{{"subject": "", "quote": "", "left": ""}}], "steps": [{{"quote": "", "how": "", "why_owner": "", "owner": "", "text": "", "weight": 0}}]}}"""
+STEPS_MAX = 8
+LOOSE_MAX = 3  # of them with nobody's name: large plans of that kind pushed out what people had taken on
 COMBINE_PROMPT = (
     "Below are the notes of consecutive parts of one meeting, each a JSON object. Merge them"
     " into the notes of the whole meeting: one summary in {paras} paragraphs and about {words} words, a paragraph per main"
@@ -370,12 +389,14 @@ def coerce_draft(obj, source: str | None = None, participants: tuple = ()) -> di
     known = [n for n in dict.fromkeys([s for _, s in starts if s] + list(participants)) if n]
 
     def owner(i: dict, at: int) -> str | None:
-        """The model's pick if it is a known person (a short "Alex" is "Alexandre"), else the quote's speaker."""
+        """The model's pick if it is a known person (a short "Alex" is "Alexandre"), nobody when it
+        says it does not know, and the quote's speaker only when it says nothing: the one speaking is
+        as often the one asking."""
         pick = i.get("owner").strip().casefold() if isinstance(i.get("owner"), str) else ""
         for n in known if pick else []:
             if n.casefold().startswith(pick) or pick.startswith(n.casefold()):
                 return n
-        return next((s for o, s in reversed(starts) if o <= at), None)
+        return None if "owner" in i else next((s for o, s in reversed(starts) if o <= at), None)
 
     for key in ("next", "agreements", "lessons", "nuggets"):
         items = obj.get(key)
@@ -451,6 +472,59 @@ def summary_rank(summary: str, words: int) -> tuple[bool, int]:
 TRIES = 3  # the box model's JSON is sometimes broken; one bad piece must not throw the others away
 
 
+def same_task(a: str, b: str) -> bool:
+    """Whether two sentences name one task: half the longer words of the shorter one are in both."""
+    a, b = ({w[:5] for w in _plain(t).split() if len(w) > 3} for t in (a, b))
+    return bool(a and b) and len(a & b) * 2 >= min(len(a), len(b))
+
+
+def pick_steps(got: dict, source: str, people: list) -> list[str]:
+    """The next steps out of a STEPS_PROMPT reply, the weightiest first: each on words really said,
+    its owner a known person or nobody, and what the meeting was mostly about among them."""
+    names = "|".join(re.escape(n) for n in {m.group(0).rstrip(": \t") for m in map(SPEAKER_LABEL.match, source.splitlines()) if m})
+
+    def rows(key: str) -> list[dict]:
+        return [dict(i) for i in got.get(key) or [] if isinstance(i, dict)] if isinstance(got.get(key), list) else []
+
+    items = []
+    for i in rows("steps"):
+        weight = i.get("weight") if i.get("weight") in (1, 2, 3) else 2
+        if weight > 1:  # an errand of one person's own does not belong in a note the team reads
+            items.append((weight, {**i, "owner": i.get("owner") or ""}))
+    for i in rows("main")[:3]:
+        left = i.get("left")
+        if isinstance(left, str) and left.strip() and not any(same_task(left, str(x.get("text"))) for _, x in items):
+            items.append((3, {"text": left, "quote": i.get("quote"), "owner": ""}))
+    kept = []
+    for _, i in sorted(items, key=lambda x: -x[0]):
+        if names and isinstance(i.get("quote"), str):  # a quote run over the next line's label
+            i["quote"] = re.sub(rf"\s(?:{names}):\s", " ... ", i["quote"])
+        for step in coerce_draft({"next": [i]}, source, people)["next"]:
+            loose = step == i["text"].strip()  # coerce_draft found nobody to put in front
+            if not any(same_task(step, k) for k, _ in kept) and not (loose and sum(x for _, x in kept) >= LOOSE_MAX):
+                kept.append((step, loose))
+    return [step for step, _ in kept[:STEPS_MAX]]
+
+
+def draft_steps(transcript: str, language: str, door: str, model: str, ask_fn=ask,
+                participants: list | None = None, window: int | None = None) -> list[str]:
+    """The next steps asked alone; [] when no reply holds any, and the draft's own then stand."""
+    lang = LANGUAGES.get(language, "the language the meeting was held in")
+    people = [p.strip() for p in participants or [] if isinstance(p, str) and p.strip()]
+    lead = f"Participants: {', '.join(people)}.\n\nTranscript:\n" if people else ""
+    out: list[str] = []
+    for piece in even_pieces(transcript, piece_chars(window)):
+        for _ in range(TRIES):
+            try:
+                got = ask_fn(door, model, STEPS_PROMPT.format(language=lang), lead + piece)
+            except ValueError:  # broken JSON, asked again
+                continue
+            if steps := pick_steps(got if isinstance(got, dict) else {}, piece, people):
+                out += [s for s in steps if not any(same_task(s, k) for k in out)]
+                break
+    return out[:ITEMS_MAX]
+
+
 def draft_notes(transcript: str, language: str, door: str, model: str, ask_fn=ask,
                 participants: list | None = None, window: int | None = None) -> dict:
     lang = LANGUAGES.get(language, "the language the meeting was held in")
@@ -503,6 +577,9 @@ NEAR, MARGIN = 0.45, 0.2
 # alike voices, Neil and Nico: Neil through a phone scored 0.08-0.11 higher as Nico
 # (2026-12-30), Nico himself 0.20-0.42 higher (2026-11-23, 2026-11-26).
 UNLISTED_LEAD = 0.15
+# A voice is learned only from this many lines. Learned from 8 and 23 lines (2026-12-30), a sample
+# held two people's voices at once.
+LEARN_LINES = 40
 
 
 def same_person(a: str, b: str) -> bool:
@@ -541,6 +618,13 @@ def speaker_names(emb: dict, known: dict, floor: float, participants: list,
         best = max((score(label, n) for n in others), default=0.0)
         return best >= floor and best - max((score(label, n) for n in listed), default=0.0) >= UNLISTED_LEAD
 
+    def closer_to_another(label: str, name: str) -> bool:
+        """Whether an enrolled person's label sounds more like someone else on the list. Scraps of
+        Alexandre were learned as Neil, and Alexandre then scored 0.90 as Neil (2026-12-30)."""
+        own = [n for n in listed if known[n] and same_person(n.casefold(), name.casefold())]
+        return bool(own) and max(score(label, n) for n in own) <= max(
+            (score(label, n) for n in listed if n not in own), default=0.0)
+
     ours = {lab: v for lab, v in emb.items() if not is_other(lab)}
     named = voices.match(ours, {n: known[n] for n in listed}, floor)
     for k in people:
@@ -548,15 +632,17 @@ def speaker_names(emb: dict, known: dict, floor: float, participants: list,
             if not samples or name in named.values() or not same_person(k, name.casefold()):
                 continue
             near = sorted(((score(lab, name), lab) for lab in real if lab in ours and lab not in named), reverse=True)
-            if near and near[0][0] >= NEAR and (len(near) == 1 or near[0][0] - near[1][0] >= MARGIN):
+            if (near and near[0][0] >= NEAR and (len(near) == 1 or near[0][0] - near[1][0] >= MARGIN)
+                    and not closer_to_another(near[0][1], name)):
                 named[near[0][1]] = learned[near[0][1]] = name
     named |= voices.match({lab: v for lab, v in emb.items() if lab not in named}, {n: known[n] for n in others}, floor)
     taken = {n.casefold() for n in named.values()}
     left_people = [p for k, p in people.items() if not any(same_person(k, t) for t in taken)]
     left_labels = [lab for lab in real if lab not in named]
-    if len(left_labels) == 1 and len(left_people) == 1:
+    if len(left_labels) == 1 and len(left_people) == 1 and not closer_to_another(left_labels[0], left_people[0]):
         learned[left_labels[0]] = left_people[0]
-    return {**named, **learned}, learned
+    named |= learned
+    return named, {lab: n for lab, n in learned.items() if not total or (lines or {}).get(lab, 0) >= LEARN_LINES}
 
 
 def transcribe(audio: Path, language: str, participants: list | None = None) -> tuple[str, list[dict]]:
@@ -670,6 +756,7 @@ def process_folder(pod: Pod, folder: str, door: str, model: str, window: int | N
         write_results(pod.put, folder, transcript, coerce_draft({}), tl)
         return "done, drafted with the meeting's last part"
     draft = draft_notes(whole, language, door, model, participants=people, window=window)
+    draft["next"] = draft_steps(whole, language, door, model, participants=people, window=window) or draft["next"]
     # The phone drops the proposals of every part named here: one meeting, one draft.
     draft["parts"] = [name_of(p) for p in parts]
     # When it was written: the phone reads a part it already landed again only for a later
@@ -919,6 +1006,39 @@ def selftest() -> None:
     d = draft_notes(said, "en", "d", "m", lambda *a: reply, participants=["Alex", "Neil"])
     assert d["next"] == ["Neil: Generate the menu", "Alexandre: Send the roadmap", "Book the room",
                          "Neil: Review it"], d
+    # A model that says it does not know who, or names a stranger, gives no owner: never the one who asked.
+    reply = {"summary": full, "next": [
+        {"text": "Send the roadmap", "owner": "", "quote": "can you send the roadmap"},
+        {"text": "Book the room", "owner": "Bob", "quote": "generate the menu"}]}
+    assert draft_notes(said, "en", "d", "m", lambda *a: reply)["next"] == ["Send the roadmap", "Book the room"]
+    # Next steps asked alone: the weightiest first, what the meeting was about added when no step says
+    # it, one task once, a quote over two speakers' lines found, words never said dropped.
+    steps = {"main": [{"subject": "menu", "quote": "generate the menu", "left": "Design the menu of the canteen"},
+                      {"subject": "roadmap", "quote": "send the roadmap", "left": "Send the whole roadmap"},
+                      {"subject": "talk", "quote": "generate the menu", "left": ""}],
+             "steps": [{"quote": "I will book the room", "how": "asked", "owner": "Neil", "text": "Book the room", "weight": 2},
+                       {"quote": "send the roadmap to me? Alexandre: Sure", "how": "asked", "owner": "Alex",
+                        "text": "Send the roadmap", "weight": 2},
+                       {"quote": "never said by anyone", "how": "taken", "owner": "Neil", "text": "Invented", "weight": 3},
+                       {"quote": "generate the menu", "how": "taken", "owner": "Neil", "text": "Run an errand", "weight": 1}]}
+    assert pick_steps(steps, said, ["Alex", "Neil"]) == [
+        "Design the menu of the canteen", "Alexandre: Send the roadmap", "Neil: Book the room"]
+    # Plans nobody took never crowd out what somebody did.
+    plans = [{"quote": "generate the menu", "how": "wanted", "owner": "", "text": t, "weight": 3}
+             for t in ("Write strategy", "Launch website", "Build palace", "Organise festival")]
+    got = pick_steps({"steps": plans + [{"quote": "send the roadmap", "owner": "Alex", "text": "Send the roadmap", "weight": 2}]},
+                     said, ["Alex", "Neil"])
+    assert len(got) == LOOSE_MAX + 1 and got[-1] == "Alexandre: Send the roadmap", got
+    for odd in ({}, {"steps": "x", "main": 3}, {"steps": [None, {"text": 4}]}, {"main": [{"left": 5}]}):
+        assert pick_steps(odd, said, []) == [], odd
+    replies = [ValueError("broken"), steps]
+    def once_broken(*a):
+        got = replies.pop(0)
+        if isinstance(got, Exception):
+            raise got
+        return got
+    assert len(draft_steps(said, "en", "d", "m", once_broken, ["Alex", "Neil"])) == 3 and not replies
+    assert draft_steps(said, "en", "d", "m", lambda *a: {"steps": []}, []) == [], "the draft's own steps then stand"
     # A quote copied with its line's label, as the model often does, is still found.
     reply = {"summary": full, "agreements": [
         {"text": "Roadmap", "quote": "Neil: Alexandre, can you send ... Alexandre: Sure."}]}
@@ -1188,6 +1308,13 @@ def selftest() -> None:
     # Clearly the unlisted person (2026-11-23: 0.58 as Neil, 0.85 as Nico): Nico dropped in.
     room = {"S0": voice(0.88, 0.3, 0.3), "S1": voice(0.1, 0.5, 0.85)}
     assert sn(room, three, 0.7, ["Alex", "Neil"]) == ({"S0": "Alexandre", "S1": "Nico"}, {})
+    # A scrap of Alexandre alone in a part (2026-12-30: 0.64 as him, 0.38 as Neil), or left over beside
+    # both of them, is not Neil, whatever Neil's chances; and too few lines are named but never learned.
+    assert sn({"S0": voice(0.64, 0.48, 0.3)}, three, 0.7, ["Neil", "Alex"], {"S0": 60}) == (
+        {"S0": "Alexandre"}, {"S0": "Alexandre"})
+    assert sn({"S0": voice(0.64, 0.38, 0.3)}, three, 0.7, ["Alex", "Neil"], {"S0": 8}) == ({"S0": "Alexandre"}, {})
+    room = {"S0": voice(0.83, 0.3, 0.3), "S1": voice(0.68, 0.34, 0.3)}
+    assert sn(room, three, 0.7, ["Alex", "Neil"], {"S0": 62, "S1": 60}) == ({"S0": "Alexandre"}, {})
     # Everyone already known: nothing learned twice.
     assert sn({"S0": me, "S1": other}, {"Alex": [me], "Neil": [other]}, 0.7, ["Alex", "Neil"])[1] == {}
     print("ok")
