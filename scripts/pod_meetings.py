@@ -1022,7 +1022,7 @@ def selftest() -> None:
                        {"quote": "never said by anyone", "how": "taken", "owner": "Neil", "text": "Invented", "weight": 3},
                        {"quote": "generate the menu", "how": "taken", "owner": "Neil", "text": "Run an errand", "weight": 1}]}
     assert pick_steps(steps, said, ["Alex", "Neil"]) == [
-        "Design the menu of the canteen", "Alexandre: Send the roadmap", "Neil: Book the room"]
+        "Design the menu of the canteen", "Neil: Book the room", "Alexandre: Send the roadmap"]
     # Plans nobody took never crowd out what somebody did.
     plans = [{"quote": "generate the menu", "how": "wanted", "owner": "", "text": t, "weight": 3}
              for t in ("Write strategy", "Launch website", "Build palace", "Organise festival")]
